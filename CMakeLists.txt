@@ -1,15 +1,12 @@
-cmake_minimum_required (VERSION 2.4)
-
-if(COMMAND cmake_policy)
-      cmake_policy(SET CMP0003 NEW)
-endif(COMMAND cmake_policy)
+cmake_minimum_required (VERSION 3.16)
 
 project (pkcs11 C)
 
 set(VERSION "1.0.0")
 
-set(PKCS11_PROXY_SRCS gck-rpc-module.c gck-rpc-message.c gck-rpc-util.c egg-buffer.c gck-rpc-tls-psk.c)
-set(PKCS11_DAEMON_SRCS egg-buffer.c gck-rpc-daemon-standalone.c gck-rpc-dispatch.c gck-rpc-message.c gck-rpc-util.c syscall-reporter.c syscall-names.h gck-rpc-tls-psk.c)
+set(PKCS11_COMMON_SRCS gck-rpc-message.c gck-rpc-mechanism.c gck-rpc-attributes.c gck-rpc-util.c egg-buffer.c gck-rpc-tls-psk.c)
+set(PKCS11_PROXY_SRCS gck-rpc-module.c ${PKCS11_COMMON_SRCS})
+set(PKCS11_DAEMON_SRCS gck-rpc-daemon-standalone.c gck-rpc-dispatch.c ${PKCS11_COMMON_SRCS})
 
 # Uncomment for a debug build
 #set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0 -ggdb")
@@ -19,16 +16,17 @@ if (APPLE)
     set(ENV{PKG_CONFIG_PATH} "/usr/local/opt/openssl/lib/pkgconfig/:$ENV{PKG_CONFIG_PATH}")
 endif()
 
-find_package(PkgConfig REQUIRED)
-pkg_search_module(OPENSSL REQUIRED openssl)
-
-if( OPENSSL_FOUND )
-
-    include_directories(${OPENSSL_INCLUDE_DIRS})
-    link_directories(${OPENSSL_LIBRARY_DIRS})
-    message(STATUS "Using OpenSSL ${OPENSSL_VERSION}")
-else()
-    # Error; with REQUIRED, pkg_search_module() will throw an error by it's own
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+option(ENABLE_SECCOMP "Enable the historical daemon syscall filter" OFF)
+if(ENABLE_SECCOMP)
+    find_path(SECCOMP_INCLUDE_DIR seccomp.h)
+    find_library(SECCOMP_LIBRARY seccomp)
+    if(NOT SECCOMP_INCLUDE_DIR OR NOT SECCOMP_LIBRARY)
+        message(FATAL_ERROR "ENABLE_SECCOMP requires libseccomp development files")
+    endif()
+    add_definitions(-DSECCOMP)
+    include_directories(${SECCOMP_INCLUDE_DIR})
 endif()
 
 add_definitions(-Wall)
@@ -55,21 +53,22 @@ if (WIN32)
   target_link_libraries (pkcs11-proxy ws2_32)
 endif (WIN32)
 
-target_link_libraries (pkcs11-proxy pthread ssl crypto)
-
-if (APPLE)
-    target_link_libraries (pkcs11-daemon dl pthread ssl crypto)
-else()
-    target_link_libraries (pkcs11-daemon dl pthread ssl crypto seccomp)
+target_link_libraries (pkcs11-proxy Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries (pkcs11-daemon ${CMAKE_DL_LIBS} Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+if(ENABLE_SECCOMP)
+    target_link_libraries(pkcs11-daemon ${SECCOMP_LIBRARY})
 endif()
 
-install_targets (/lib pkcs11-proxy)
-install_targets (/bin pkcs11-daemon)
-
-add_custom_command(
-   OUTPUT syscall-names.h
-   COMMAND ${CMAKE_SOURCE_DIR}/mksyscalls.sh
-   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+include(GNUInstallDirs)
+install(TARGETS pkcs11-proxy pkcs11-daemon
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES NOTICE COPYING.LIB COPYING pkcs11/pkcs11.h
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/pkcs11-proxy)
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 set(CPACK_PACKAGE_VERSION ${VERSION})
 set(CPACK_GENERATOR "RPM")

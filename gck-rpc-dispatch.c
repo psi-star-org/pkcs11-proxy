@@ -65,31 +65,38 @@
 
 /* Where we dispatch the calls to */
 static CK_FUNCTION_LIST_PTR pkcs11_module = NULL;
+static CK_FUNCTION_LIST_3_0_PTR pkcs11_module_3 = NULL;
+static CK_FUNCTION_LIST_3_2_PTR pkcs11_module_32 = NULL;
+
+void gck_rpc_layer_set_interface(CK_INTERFACE_PTR interface)
+{
+	CK_VERSION *version = interface ? interface->pFunctionList : NULL;
+	pkcs11_module_3 = version && version->major >= 3 ? interface->pFunctionList : NULL;
+	pkcs11_module_32 = version && (version->major > 3 ||
+		(version->major == 3 && version->minor >= 2)) ? interface->pFunctionList : NULL;
+}
 
 /* The error returned on protocol failures */
 #define PARSE_ERROR CKR_DEVICE_ERROR
 #define PREP_ERROR  CKR_DEVICE_MEMORY
 
-typedef struct {
-	CK_SESSION_HANDLE id;
-	CK_SLOT_ID slot;
-} SessionState;
+typedef struct _CallAllocation {
+	struct _CallAllocation *next;
+	size_t length;
+} CallAllocation;
 
 typedef struct _CallState {
 	GckRpcMessage *req;
 	GckRpcMessage *resp;
 	void *allocated;
 	uint64_t appid;
+	CK_SESSION_HANDLE active_session;
 	int call;
 	int sock;
         int (*read)(void *cs, unsigned char *,size_t);
         int (*write)(void *cs, unsigned char *,size_t);
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
-	/* XXX Maybe sessions should be a linked list instead, to remove the hard
-	 * upper limit and reduce typical memory use.
-	 */
-	SessionState sessions[PKCS11PROXY_MAX_SESSION_COUNT];
 	GckRpcTlsPskState *tls;
 } CallState;
 
@@ -105,10 +112,144 @@ static DispatchState *pkcs11_dispatchers = NULL;
 /* A mutex to protect the dispatcher list */
 static pthread_mutex_t pkcs11_dispatchers_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+typedef struct _HandleMapping {
+	struct _HandleMapping *next;
+	uint64_t appid;
+	CallState *owner;
+	CK_ULONG remote, local;
+	CK_SESSION_HANDLE session;
+	CK_SLOT_ID slot;
+	int object;
+} HandleMapping;
+
+static HandleMapping *handles;
+static CK_ULONG next_handle = 0x10000000UL;
+static pthread_mutex_t handles_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int object_argument(const char *name)
+{
+	return !strcmp(name, "object") || !strcmp(name, "new_object") ||
+		!strcmp(name, "key") || !strcmp(name, "public_key") ||
+		!strcmp(name, "private_key") || !strcmp(name, "base_key") ||
+		!strcmp(name, "wrapping_key") || !strcmp(name, "unwrapping_key") ||
+		!strcmp(name, "encryption_key") || !strcmp(name, "authentication_key");
+}
+
+static CK_RV input_handle(CallState *cs, const char *name, CK_ULONG *value)
+{
+	HandleMapping *entry;
+	int object = object_argument(name);
+	if (strcmp(name, "session") && !object) return CKR_OK;
+	if (object && !*value) return CKR_OK; /* Optional keys in SetOperationState. */
+	pthread_mutex_lock(&handles_mutex);
+	for (entry = handles; entry; entry = entry->next) {
+		if (entry->appid == cs->appid && entry->object == object &&
+		    entry->remote == *value) break;
+	}
+	if (entry) {
+		*value = entry->local;
+		if (!object) cs->active_session = *value;
+	}
+	pthread_mutex_unlock(&handles_mutex);
+	return entry ? CKR_OK : (object ? CKR_OBJECT_HANDLE_INVALID : CKR_SESSION_HANDLE_INVALID);
+}
+
+static CK_RV output_handle(CallState *cs, const char *name, CK_ULONG *value, CK_SLOT_ID slot)
+{
+	HandleMapping *entry;
+	int object = object_argument(name);
+	if ((strcmp(name, "session") && !object) || !*value) return CKR_OK;
+	pthread_mutex_lock(&handles_mutex);
+	for (entry = handles; entry; entry = entry->next)
+		if (entry->appid == cs->appid && entry->object == object && entry->local == *value) break;
+	if (!entry && next_handle) {
+		entry = calloc(1, sizeof(*entry));
+		if (entry) {
+			entry->appid = cs->appid;
+			entry->owner = cs;
+			entry->object = object;
+			entry->local = *value;
+			entry->remote = next_handle++;
+			entry->session = object ? cs->active_session : *value;
+			entry->slot = slot;
+			if (object) {
+				CK_BBOOL token = CK_FALSE;
+				CK_ATTRIBUTE attribute = {CKA_TOKEN, &token, sizeof(token)};
+				HandleMapping *session;
+				for (session = handles; session; session = session->next)
+					if (!session->object && session->appid == cs->appid &&
+					    session->local == cs->active_session) {
+						entry->slot = session->slot;
+						break;
+					}
+				if (pkcs11_module->C_GetAttributeValue &&
+				    pkcs11_module->C_GetAttributeValue(cs->active_session, *value, &attribute, 1) == CKR_OK &&
+				    token == CK_TRUE)
+					entry->session = CK_INVALID_HANDLE;
+			}
+			entry->next = handles;
+			handles = entry;
+		}
+	}
+	if (entry) *value = entry->remote;
+	pthread_mutex_unlock(&handles_mutex);
+	return entry ? CKR_OK : CKR_HOST_MEMORY;
+}
+
+static void forget_session(uint64_t appid, CK_SESSION_HANDLE session)
+{
+	HandleMapping **link = &handles, *entry;
+	CK_SLOT_ID slot = 0;
+	int found = 0;
+	for (entry = handles; entry; entry = entry->next)
+		if (!entry->object && entry->appid == appid && entry->local == session) {
+			slot = entry->slot;
+			found = 1;
+			break;
+		}
+	while ((entry = *link) != NULL) {
+		if (entry->appid == appid && entry->session == session) {
+			*link = entry->next;
+			free(entry);
+		} else link = &entry->next;
+	}
+	if (!found) return;
+	for (entry = handles; entry; entry = entry->next)
+		if (!entry->object && entry->appid == appid && entry->slot == slot) return;
+	/* Token handles survive an individual session, but not the last one. */
+	link = &handles;
+	while ((entry = *link) != NULL) {
+		if (entry->object && entry->appid == appid && entry->slot == slot) {
+			*link = entry->next;
+			free(entry);
+		} else link = &entry->next;
+	}
+}
+
+static CK_RV close_mapped_sessions(CallState *cs, int all, int filter_slot, CK_SLOT_ID slot)
+{
+	HandleMapping *entry;
+	CK_RV result = CKR_OK, current;
+	pthread_mutex_lock(&handles_mutex);
+	for (;;) {
+		for (entry = handles; entry; entry = entry->next)
+			if (!entry->object && entry->appid == cs->appid &&
+			    (all || entry->owner == cs) && (!filter_slot || entry->slot == slot)) break;
+		if (!entry) break;
+		current = pkcs11_module->C_CloseSession(entry->local);
+		if (current != CKR_OK && current != CKR_SESSION_CLOSED &&
+		    current != CKR_SESSION_HANDLE_INVALID) result = current;
+		forget_session(cs->appid, entry->local);
+	}
+	pthread_mutex_unlock(&handles_mutex);
+	return result;
+}
+
 /* To be able to call C_Finalize from call_uninit. */
 static CK_RV rpc_C_Finalize(CallState *);
 
 static int _install_dispatch_syscall_filter(int use_tls);
+static void *mechanism_alloc(void *context, size_t size);
 
 /* -----------------------------------------------------------------------------
  * LOGGING and DEBUGGING
@@ -136,7 +277,7 @@ void gck_rpc_log(const char *msg, ...)
 	vfprintf(stderr, msg, ap);
 	fprintf(stderr, "\n");
 #else
-        vsyslog(LOG_INFO,msg,ap);        
+        vsyslog(LOG_INFO,msg,ap);
 #endif
 	va_end(ap);
 }
@@ -163,26 +304,44 @@ static int call_init(CallState * cs)
 
 static void *call_alloc(CallState * cs, size_t length)
 {
-	void **data;
+	CallAllocation *data;
 
 	assert(cs);
 
 	if (length > 0x7fffffff)
 		return NULL;
 
-	data = malloc(sizeof(void *) + length);
+	data = malloc(sizeof(*data) + length);
 	if (!data)
 		return NULL;
 
 	/* Munch up the memory to help catch bugs */
-	memset(data, 0xff, sizeof(void *) + length);
+	memset(data, 0xff, sizeof(*data) + length);
 
 	/* Store pointer to next allocated block at beginning */
-	*data = cs->allocated;
+	data->next = cs->allocated;
+	data->length = length;
 	cs->allocated = data;
 
 	/* Data starts after first pointer */
 	return (void *)(data + 1);
+}
+
+static void bound_output_attributes(CallState *cs, CK_ATTRIBUTE_PTR attrs, CK_ULONG count, unsigned depth)
+{
+	if (depth > 8) return;
+	for (CK_ULONG i = 0; i < count; ++i) {
+		CallAllocation *block;
+		CK_ATTRIBUTE *attr = attrs + i;
+		if (!attr->pValue || attr->ulValueLen == CK_UNAVAILABLE_INFORMATION) continue;
+		for (block = cs->allocated; block && block + 1 != attr->pValue; block = block->next) {}
+		if (!block || block->length < attr->ulValueLen) {
+			attr->pValue = NULL;
+		} else if (attr->type == CKA_WRAP_TEMPLATE || attr->type == CKA_UNWRAP_TEMPLATE ||
+		           attr->type == CKA_DERIVE_TEMPLATE) {
+			bound_output_attributes(cs, attr->pValue, attr->ulValueLen / sizeof(CK_ATTRIBUTE), depth + 1);
+		}
+	}
 }
 
 static void call_reset(CallState * cs)
@@ -241,16 +400,19 @@ proto_read_byte_buffer(CallState * cs, CK_BYTE_PTR * buffer,
 	msg = cs->req;
 
 	/* Check that we're supposed to be reading this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fy"));
+	if (!gck_rpc_message_verify_part(msg, "fy")) return PARSE_ERROR;
 
 	if (!egg_buffer_get_byte
 	    (&msg->buffer, msg->parsed, &msg->parsed, &flags))
+		return PARSE_ERROR;
+	if (flags & ~(GCK_RPC_BYTE_BUFFER_NULL_COUNT | GCK_RPC_BYTE_BUFFER_NULL_DATA))
 		return PARSE_ERROR;
 
 	/* The number of ulongs there's room for on the other end */
 	if (!egg_buffer_get_uint32
 	    (&msg->buffer, msg->parsed, &msg->parsed, &length))
 		return PARSE_ERROR;
+	if (length > GCK_RPC_MAX_MESSAGE) return PARSE_ERROR;
 
 
 	**n_buffer = length;
@@ -281,7 +443,7 @@ proto_read_byte_array(CallState * cs, CK_BYTE_PTR * array, CK_ULONG * n_array)
 	msg = cs->req;
 
 	/* Check that we're supposed to have this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "ay"));
+	if (!gck_rpc_message_verify_part(msg, "ay")) return PARSE_ERROR;
 
 	/* Read out the byte which says whether data is present or not */
 	if (!egg_buffer_get_byte
@@ -352,7 +514,7 @@ proto_read_ulong_buffer(CallState * cs, CK_ULONG_PTR * buffer,
 	msg = cs->req;
 
 	/* Check that we're supposed to be reading this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fu"));
+	if (!gck_rpc_message_verify_part(msg, "fu")) return PARSE_ERROR;
 
 	/* The number of ulongs there's room for on the other end */
 	if (!egg_buffer_get_uint32
@@ -406,153 +568,16 @@ static CK_RV
 proto_read_attribute_buffer(CallState * cs, CK_ATTRIBUTE_PTR * result,
 			    CK_ULONG * n_result)
 {
-	CK_ATTRIBUTE_PTR attrs;
-	GckRpcMessage *msg;
-	uint32_t n_attrs, i;
-	uint32_t value;
-
-	assert(cs);
-	assert(result);
-	assert(n_result);
-
-	msg = cs->req;
-
-	/* Make sure this is in the rigth order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fA"));
-
-	/* Read the number of attributes */
-	if (!egg_buffer_get_uint32
-	    (&msg->buffer, msg->parsed, &msg->parsed, &n_attrs))
-		return PARSE_ERROR;
-
-	/* Allocate memory for the attribute structures */
-	attrs = call_alloc(cs, n_attrs * sizeof(CK_ATTRIBUTE));
-	if (!attrs)
-		return CKR_DEVICE_MEMORY;
-
-	/* Now go through and fill in each one */
-	for (i = 0; i < n_attrs; ++i) {
-
-		/* The attribute type */
-		if (!egg_buffer_get_uint32
-		    (&msg->buffer, msg->parsed, &msg->parsed, &value))
-			return PARSE_ERROR;
-
-		attrs[i].type = value;
-
-		/* The number of bytes to allocate */
-		if (!egg_buffer_get_uint32
-		    (&msg->buffer, msg->parsed, &msg->parsed, &value))
-			return PARSE_ERROR;
-
-		if (value == 0) {
-			attrs[i].pValue = NULL;
-			attrs[i].ulValueLen = 0;
-		} else {
-			attrs[i].pValue = call_alloc(cs, value);
-			if (!attrs[i].pValue)
-				return CKR_DEVICE_MEMORY;
-			attrs[i].ulValueLen = value;
-		}
-	}
-
-	*result = attrs;
-	*n_result = n_attrs;
-	return CKR_OK;
+	return gck_rpc_attributes_read(cs->req, result, n_result, 1, mechanism_alloc, cs);
 }
 
 static CK_RV
 proto_read_attribute_array(CallState * cs, CK_ATTRIBUTE_PTR * result,
 			   CK_ULONG * n_result)
 {
-	CK_ATTRIBUTE_PTR attrs;
-	const unsigned char *data;
-	unsigned char valid;
-	GckRpcMessage *msg;
-	uint32_t n_attrs, i;
-	uint32_t value;
-	size_t n_data;
-
-	assert(cs);
-	assert(result);
-	assert(n_result);
-
-	msg = cs->req;
-
-	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "aA"));
-
-	/* Read the number of attributes */
-	if (!egg_buffer_get_uint32
-	    (&msg->buffer, msg->parsed, &msg->parsed, &n_attrs))
-		return PARSE_ERROR;
-
-	if (! n_attrs) {
-		/* If there are no attributes, it makes most sense to make result
-		 * a NULL pointer. What use could one have of a potentially dangling
-		 * pointer anyways?
-		 */
-		*result = NULL_PTR;
-		*n_result = n_attrs;
-		return CKR_OK;
-	}
-
-	/* Allocate memory for the attribute structures */
-	attrs = call_alloc(cs, n_attrs * sizeof(CK_ATTRIBUTE));
-	if (!attrs)
-		return CKR_DEVICE_MEMORY;
-
-	/* Now go through and fill in each one */
-	for (i = 0; i < n_attrs; ++i) {
-
-		/* The attribute type */
-		if (!egg_buffer_get_uint32
-		    (&msg->buffer, msg->parsed, &msg->parsed, &value))
-			return PARSE_ERROR;
-
-		attrs[i].type = value;
-
-		/* Whether this one is valid or not */
-		if (!egg_buffer_get_byte
-		    (&msg->buffer, msg->parsed, &msg->parsed, &valid))
-			return PARSE_ERROR;
-
-		if (valid) {
-			if (!egg_buffer_get_uint32
-			    (&msg->buffer, msg->parsed, &msg->parsed, &value))
-				return PARSE_ERROR;
-			if (!egg_buffer_get_byte_array
-			    (&msg->buffer, msg->parsed, &msg->parsed, &data,
-			     &n_data))
-				return PARSE_ERROR;
-
-			if (data != NULL && n_data != value) {
-				gck_rpc_warn
-				    ("attribute length and data do not match");
-				return PARSE_ERROR;
-			}
-
-			CK_ULONG a;
-
-			if (value == sizeof (uint64_t) &&
-			    value != sizeof (CK_ULONG) &&
-			    gck_rpc_has_ulong_parameter(attrs[i].type)) {
-
-				value = sizeof (CK_ULONG);
-				a = *(uint64_t *)data;
-				*(CK_ULONG *)data = a;
-			}
-			attrs[i].pValue = (CK_VOID_PTR) data;
-			attrs[i].ulValueLen = value;
-		} else {
-			attrs[i].pValue = NULL;
-			attrs[i].ulValueLen = -1;
-		}
-	}
-
-	*result = attrs;
-	*n_result = n_attrs;
-	return CKR_OK;
+	CK_RV ret = gck_rpc_attributes_read(cs->req, result, n_result, 0, mechanism_alloc, cs);
+	if (ret == CKR_OK && !gck_rpc_attributes_valid(*result, *n_result)) return CKR_ATTRIBUTE_VALUE_INVALID;
+	return ret;
 }
 
 static CK_RV
@@ -579,6 +604,7 @@ proto_write_attribute_array(CallState * cs, CK_ATTRIBUTE_PTR array,
 		return ret;
 	};
 
+	bound_output_attributes(cs, array, len, 0);
 	if (!gck_rpc_message_write_attribute_array(cs->resp, array, len) ||
 	    !gck_rpc_message_write_ulong(cs->resp, ret))
 		return PREP_ERROR;
@@ -598,7 +624,7 @@ static CK_RV proto_read_space_string(CallState * cs, CK_UTF8CHAR_PTR * val, CK_U
 	msg = cs->req;
 
 	/* Check that we're supposed to have this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "s"));
+	if (!gck_rpc_message_verify_part(msg, "s")) return PARSE_ERROR;
 
 	if (!egg_buffer_get_byte_array
 	    (&msg->buffer, msg->parsed, &msg->parsed, &data, &n_data))
@@ -614,35 +640,14 @@ static CK_RV proto_read_space_string(CallState * cs, CK_UTF8CHAR_PTR * val, CK_U
 	return CKR_OK;
 }
 
+static void *mechanism_alloc(void *context, size_t size)
+{
+	return call_alloc(context, size);
+}
+
 static CK_RV proto_read_mechanism(CallState * cs, CK_MECHANISM_PTR mech)
 {
-	GckRpcMessage *msg;
-	const unsigned char *data;
-	uint32_t value;
-	size_t n_data;
-
-	assert(cs);
-	assert(mech);
-
-	msg = cs->req;
-
-	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "M"));
-
-	/* The mechanism type */
-	if (!egg_buffer_get_uint32
-	    (&msg->buffer, msg->parsed, &msg->parsed, &value))
-		return PARSE_ERROR;
-
-	/* The mechanism data */
-	if (!egg_buffer_get_byte_array
-	    (&msg->buffer, msg->parsed, &msg->parsed, &data, &n_data))
-		return PARSE_ERROR;
-
-	mech->mechanism = value;
-	mech->pParameter = (CK_VOID_PTR) data;
-	mech->ulParameterLen = n_data;
-	return CKR_OK;
+	return gck_rpc_mechanism_decode(cs->req, mech, mechanism_alloc, cs);
 }
 
 static CK_RV proto_write_info(CallState * cs, CK_INFO_PTR info)
@@ -770,10 +775,11 @@ static CK_RV proto_write_session_info(CallState * cs, CK_SESSION_INFO_PTR info)
 	{  \
 		CK_ ## call_id _func = pkcs11_module-> call_id; \
 		CK_RV _ret = CKR_OK; \
-		if (!_func) { _ret = CKR_GENERAL_ERROR; goto _cleanup; }
+		if (!_func) { _ret = CKR_FUNCTION_NOT_SUPPORTED; goto _cleanup; }
 
 #define PROCESS_CALL(args)\
 	assert (gck_rpc_message_is_verified (cs->req)); \
+	if (cs->req->parsed != cs->req->buffer.len) { _ret = PARSE_ERROR; goto _cleanup; } \
 	_ret = _func args
 
 #define END_CALL \
@@ -788,7 +794,9 @@ static CK_RV proto_write_session_info(CallState * cs, CK_SESSION_INFO_PTR info)
 
 #define IN_ULONG(val) \
 	if (!gck_rpc_message_read_ulong (cs->req, &val)) \
-		{ _ret = PARSE_ERROR; goto _cleanup; }
+		{ _ret = PARSE_ERROR; goto _cleanup; } \
+	_ret = input_handle(cs, #val, &val); \
+	if (_ret != CKR_OK) goto _cleanup;
 
 #define IN_SPACE_STRING(val, len)			   \
 	_ret = proto_read_space_string (cs, &val, len);	   \
@@ -816,9 +824,13 @@ static CK_RV proto_write_session_info(CallState * cs, CK_SESSION_INFO_PTR info)
 
 #define IN_MECHANISM(mech) \
 	_ret = proto_read_mechanism (cs, &mech); \
+	if (_ret == CKR_OK && mech.mechanism == CKM_CONCATENATE_BASE_AND_KEY && \
+	    mech.pParameter && mech.ulParameterLen == sizeof(CK_OBJECT_HANDLE)) \
+		_ret = input_handle(cs, "key", mech.pParameter); \
 	if (_ret != CKR_OK) goto _cleanup;
 
 #define OUT_ULONG(val) \
+	if (_ret == CKR_OK) _ret = output_handle(cs, #val, &val, 0); \
 	if (_ret == CKR_OK && !gck_rpc_message_write_ulong (cs->resp, val)) \
 		_ret = PREP_ERROR;
 
@@ -895,7 +907,6 @@ static CK_RV rpc_C_Initialize(CallState * cs)
 
 static CK_RV rpc_C_Finalize(CallState * cs)
 {
-	CK_ULONG i;
 	CK_RV ret;
 	DispatchState *ds, *next;
 
@@ -913,17 +924,8 @@ static CK_RV rpc_C_Finalize(CallState * cs)
 
 	ret = CKR_OK;
 
-	/* Close all sessions that have been opened by this thread, regardless of slot */
-	for (i = 0; i < PKCS11PROXY_MAX_SESSION_COUNT; i++) {
-		if (cs->sessions[i].id) {
-			gck_rpc_log("Closing session %li on position %i", cs->sessions[i].id, i);
-
-			ret = (pkcs11_module->C_CloseSession) (cs->sessions[i].id);
-			if (ret != CKR_OK)
-				break;
-			cs->sessions[i].id = 0;
-		}
-	}
+	ret = close_mapped_sessions(cs, cs->req &&
+		cs->req->call_id == GCK_RPC_CALL_C_Finalize, 0, 0);
 
 	/* Make all C_WaitForSlotEvent calls return */
 	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
@@ -1081,21 +1083,11 @@ static CK_RV rpc_C_OpenSession(CallState * cs)
 	IN_ULONG(flags);
 	PROCESS_CALL((slot_id, flags, NULL, NULL, &session));
 	if (_ret == CKR_OK) {
-		int i;
-		/* Remember this thread opened this session. Needed for C_CloseAllSessions. */
-		for (i = 0; i < PKCS11PROXY_MAX_SESSION_COUNT; i++) {
-			if (! cs->sessions[i].id) {
-				cs->sessions[i].id = session;
-				cs->sessions[i].slot = slot_id;
-				gck_rpc_log("Session %li stored in position %i", session, i);
-				break;
-			}
-		}
-		if (i == PKCS11PROXY_MAX_SESSION_COUNT) {
-			_ret = CKR_SESSION_COUNT; goto _cleanup;
-		}
+		CK_SESSION_HANDLE local = session;
+		_ret = output_handle(cs, "session", &session, slot_id);
+		if (_ret != CKR_OK) pkcs11_module->C_CloseSession(local);
 	}
-	OUT_ULONG(session);
+	if (_ret == CKR_OK && !gck_rpc_message_write_ulong(cs->resp, session)) _ret = PREP_ERROR;
 	END_CALL;
 }
 
@@ -1107,19 +1099,9 @@ static CK_RV rpc_C_CloseSession(CallState * cs)
 	IN_ULONG(session);
 	PROCESS_CALL((session));
 	if (_ret == CKR_OK) {
-		int i;
-		/* Remove this session from this threads list */
-		for (i = 0; i < PKCS11PROXY_MAX_SESSION_COUNT; i++) {
-			if (cs->sessions[i].id == session) {
-				gck_rpc_log("Session %li removed from position %i", session, i);
-				cs->sessions[i].id = 0;
-				break;
-			}
-		}
-		if (i == PKCS11PROXY_MAX_SESSION_COUNT) {
-			/* Ignore errors, like with close() */
-			gck_rpc_log("C_CloseSession on unknown session");
-		}
+		pthread_mutex_lock(&handles_mutex);
+		forget_session(cs->appid, session);
+		pthread_mutex_unlock(&handles_mutex);
 	}
 	END_CALL;
 }
@@ -1128,7 +1110,6 @@ static CK_RV rpc_C_CloseAllSessions(CallState * cs)
 {
 	CK_SLOT_ID slot_id;
 	CK_SLOT_INFO slotInfo;
-	int i;
 
 	/* Close all sessions that have been opened by this thread. PKCS#11 (v2.2) says
 	 * C_CloseAllSessions closes all the sessions opened by one application, leaving
@@ -1147,20 +1128,7 @@ static CK_RV rpc_C_CloseAllSessions(CallState * cs)
 	if (_ret != CKR_OK)
 		goto _cleanup;
 
-	for (i = 0; i < PKCS11PROXY_MAX_SESSION_COUNT; i++) {
-		if (cs->sessions[i].id && (cs->sessions[i].slot == slot_id)) {
-			gck_rpc_log("Closing session %li on position %i with slot %i", cs->sessions[i].id, i, slot_id);
-
-			_ret = (pkcs11_module->C_CloseSession) (cs->sessions[i].id);
-			if (_ret == CKR_OK ||
-			    _ret == CKR_SESSION_CLOSED ||
-			    _ret == CKR_SESSION_HANDLE_INVALID) {
-				cs->sessions[i].id = 0;
-			}
-			if (_ret != CKR_OK)
-				goto _cleanup;
-		}
-	}
+	_ret = close_mapped_sessions(cs, 1, 1, slot_id);
 	END_CALL;
 }
 
@@ -1330,6 +1298,18 @@ static CK_RV rpc_C_DestroyObject(CallState * cs)
 	IN_ULONG(session);
 	IN_ULONG(object);
 	PROCESS_CALL((session, object));
+	if (_ret == CKR_OK) {
+		HandleMapping **link, *entry;
+		pthread_mutex_lock(&handles_mutex);
+		link = &handles;
+		while ((entry = *link) != NULL) {
+			if (entry->object && entry->appid == cs->appid && entry->local == object) {
+				*link = entry->next;
+				free(entry);
+			} else link = &entry->next;
+		}
+		pthread_mutex_unlock(&handles_mutex);
+	}
 	END_CALL;
 }
 
@@ -1402,6 +1382,11 @@ static CK_RV rpc_C_FindObjects(CallState * cs)
 	IN_ULONG(session);
 	IN_ULONG_BUFFER(objects, max_object_count);
 	PROCESS_CALL((session, objects, max_object_count, &object_count));
+	if (_ret == CKR_OK) {
+		CK_ULONG i;
+		for (i = 0; i < object_count && _ret == CKR_OK; ++i)
+			_ret = output_handle(cs, "object", objects + i, 0);
+	}
 	OUT_ULONG_ARRAY(objects, object_count);
 	END_CALL;
 }
@@ -2002,6 +1987,109 @@ static CK_RV rpc_C_GenerateRandom(CallState * cs)
 	END_CALL;
 }
 
+static CK_RV rpc_C_GetInterfaceVersion(CallState *cs)
+{
+	CK_VERSION version = {2, 40};
+	if (cs->req->parsed != cs->req->buffer.len) return PARSE_ERROR;
+	if (pkcs11_module_3) version = pkcs11_module_3->version;
+	return gck_rpc_message_write_version(cs->resp, &version) ? CKR_OK : PREP_ERROR;
+}
+
+static CK_RV rpc_C_LoginUser(CallState *cs)
+{
+	CK_SESSION_HANDLE session;
+	CK_USER_TYPE user_type;
+	CK_BYTE_PTR pin, username;
+	CK_ULONG pin_len, username_len;
+	{
+		CK_RV _ret = CKR_OK;
+		IN_ULONG(session);
+		IN_ULONG(user_type);
+		IN_BYTE_ARRAY(pin, pin_len);
+		IN_BYTE_ARRAY(username, username_len);
+		if (cs->req->parsed != cs->req->buffer.len) return PARSE_ERROR;
+		if (!pkcs11_module_3 || !pkcs11_module_3->C_LoginUser)
+			return CKR_FUNCTION_NOT_SUPPORTED;
+		return pkcs11_module_3->C_LoginUser(session, user_type, pin, pin_len, username, username_len);
+		_cleanup: return _ret;
+	}
+}
+
+static CK_RV rpc_C_EncapsulateKey(CallState *cs)
+{
+	CK_SESSION_HANDLE session;
+	CK_OBJECT_HANDLE public_key, key = CK_INVALID_HANDLE;
+	CK_MECHANISM mechanism;
+	CK_ATTRIBUTE_PTR template;
+	CK_ULONG count;
+	CK_BYTE_PTR ciphertext;
+	DECLARE_CK_ULONG_PTR(length);
+	{
+		CK_RV _ret = CKR_OK, operation;
+		IN_ULONG(session);
+		IN_MECHANISM(mechanism);
+		IN_ULONG(public_key);
+		IN_ATTRIBUTE_ARRAY(template, count);
+		IN_BYTE_BUFFER(ciphertext, length);
+		if (!length) return CKR_ARGUMENTS_BAD;
+		if (cs->req->parsed != cs->req->buffer.len) return PARSE_ERROR;
+		if (!pkcs11_module_32 || !pkcs11_module_32->C_EncapsulateKey)
+			return CKR_FUNCTION_NOT_SUPPORTED;
+		if (ciphertext) {
+			CK_ULONG required = 0;
+			CK_OBJECT_HANDLE unused = CK_INVALID_HANDLE;
+			operation = pkcs11_module_32->C_EncapsulateKey(session, &mechanism,
+				public_key, template, count, NULL, &required, &unused);
+			if (operation != CKR_OK) return operation;
+			if (*length < required) {
+				*length = required;
+				operation = CKR_BUFFER_TOO_SMALL;
+			} else {
+				operation = pkcs11_module_32->C_EncapsulateKey(session, &mechanism,
+					public_key, template, count, ciphertext, length, &key);
+			}
+		} else {
+			operation = pkcs11_module_32->C_EncapsulateKey(session, &mechanism,
+				public_key, template, count, NULL, length, &key);
+		}
+		_ret = proto_write_byte_array(cs, ciphertext, length, operation);
+		if (_ret != CKR_OK) return _ret;
+		/* Size queries and short buffers must not publish a key handle. */
+		if (!ciphertext || operation != CKR_OK) {
+			if (key != CK_INVALID_HANDLE) pkcs11_module->C_DestroyObject(session, key);
+			key = CK_INVALID_HANDLE;
+		}
+		OUT_ULONG(key);
+		_cleanup: return _ret;
+	}
+}
+
+static CK_RV rpc_C_DecapsulateKey(CallState *cs)
+{
+	CK_SESSION_HANDLE session;
+	CK_OBJECT_HANDLE private_key, key = CK_INVALID_HANDLE;
+	CK_MECHANISM mechanism;
+	CK_ATTRIBUTE_PTR template;
+	CK_ULONG count, length;
+	CK_BYTE_PTR ciphertext;
+	{
+		CK_RV _ret = CKR_OK;
+		IN_ULONG(session);
+		IN_MECHANISM(mechanism);
+		IN_ULONG(private_key);
+		IN_ATTRIBUTE_ARRAY(template, count);
+		IN_BYTE_ARRAY(ciphertext, length);
+		if (!ciphertext && length) return CKR_ARGUMENTS_BAD;
+		if (cs->req->parsed != cs->req->buffer.len) return PARSE_ERROR;
+		if (!pkcs11_module_32 || !pkcs11_module_32->C_DecapsulateKey)
+			return CKR_FUNCTION_NOT_SUPPORTED;
+		_ret = pkcs11_module_32->C_DecapsulateKey(session, &mechanism,
+			private_key, template, count, ciphertext, length, &key);
+		OUT_ULONG(key);
+		_cleanup: return _ret;
+	}
+}
+
 /* ---------------------------------------------------------------------------
  * DISPATCH THREAD HANDLING
  */
@@ -2099,6 +2187,10 @@ static int dispatch_call(CallState * cs)
 		    CASE_CALL(C_DeriveKey)
 		    CASE_CALL(C_SeedRandom)
 		    CASE_CALL(C_GenerateRandom)
+		    CASE_CALL(C_GetInterfaceVersion)
+		    CASE_CALL(C_LoginUser)
+		    CASE_CALL(C_EncapsulateKey)
+		    CASE_CALL(C_DecapsulateKey)
 #undef CASE_CALL
 	default:
 		/* This should have been caught by the parse code */
@@ -2268,7 +2360,7 @@ static void run_dispatch_loop(CallState *cs)
 
 		/* Calculate the number of bytes */
 		len = egg_buffer_decode_uint32(buf);
-		if (len >= 0x0FFFFFFF) {
+		if (len < 4 || len > GCK_RPC_MAX_MESSAGE) {
 			gck_rpc_warn
 			    ("invalid message size from module: %u bytes", len);
 			break;
@@ -2313,10 +2405,14 @@ static void *run_dispatch_thread(void *arg)
 		return NULL;
 
 	run_dispatch_loop(cs);
+	if (cs->tls) {
+		gck_rpc_close_tls(cs->tls);
+		free(cs->tls);
+		cs->tls = NULL;
+	}
 
 	/* The thread closes the socket and marks as done */
-	assert(cs->sock != -1);
-	close(cs->sock);
+	if (cs->sock != -1) close(cs->sock);
 	cs->sock = -1;
 
 	return NULL;
@@ -2360,6 +2456,7 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 	if (new_fd < 0) {
 		gck_rpc_warn("cannot accept pkcs11 connection: %s",
 			     strerror(errno));
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 
@@ -2367,6 +2464,7 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 	if (ds == NULL) {
 		gck_rpc_warn("out of memory");
 		close(new_fd);
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 
@@ -2375,14 +2473,36 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
         ds->cs.write = (int (*)(void *, unsigned char *, unsigned long))&write_all;
 	ds->cs.addr = addr;
 	ds->cs.addrlen = addrlen;
-	ds->cs.tls = tls;
+	if (tls) {
+		ds->cs.tls = calloc(1, sizeof(*tls));
+		if (!ds->cs.tls) {
+			close(new_fd);
+			free(ds);
+			pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
+			return;
+		}
+		/* SSL objects are connection-specific; only the context is shared. */
+		ds->cs.tls->initialized = 1;
+		ds->cs.tls->type = tls->type;
+		ds->cs.tls->ssl_ctx = tls->ssl_ctx;
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+		SSL_CTX_up_ref(tls->ssl_ctx);
+#else
+		CRYPTO_add(&tls->ssl_ctx->references, 1, CRYPTO_LOCK_SSL_CTX);
+#endif
+	}
 
 	error = pthread_create(&ds->thread, NULL,
 			       run_dispatch_thread, &(ds->cs));
 	if (error) {
 		gck_rpc_warn("couldn't start thread: %s", strerror(errno));
 		close(new_fd);
+		if (ds->cs.tls) {
+			gck_rpc_close_tls(ds->cs.tls);
+			free(ds->cs.tls);
+		}
 		free(ds);
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 

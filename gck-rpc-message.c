@@ -222,73 +222,14 @@ int
 gck_rpc_message_write_attribute_buffer(GckRpcMessage * msg,
 				       CK_ATTRIBUTE_PTR arr, CK_ULONG num)
 {
-	CK_ATTRIBUTE_PTR attr;
-	CK_ULONG i;
-
-	assert(!num || arr);
-	assert(msg);
-
-	/* Make sure this is in the rigth order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fA"));
-
-	/* Write the number of items */
-	egg_buffer_add_uint32(&msg->buffer, num);
-
-	for (i = 0; i < num; ++i) {
-		attr = &(arr[i]);
-
-		/* The attribute type */
-		egg_buffer_add_uint32(&msg->buffer, attr->type);
-
-		/* And the attribute buffer length */
-		egg_buffer_add_uint32(&msg->buffer,
-				      attr->pValue ? attr->ulValueLen : 0);
-	}
-
-	return !egg_buffer_has_error(&msg->buffer);
+	return gck_rpc_attributes_write(msg, arr, num, 1);
 }
 
 int
 gck_rpc_message_write_attribute_array(GckRpcMessage * msg,
 				      CK_ATTRIBUTE_PTR arr, CK_ULONG num)
 {
-	CK_ULONG i;
-	CK_ATTRIBUTE_PTR attr;
-	unsigned char validity;
-
-	assert(!num || arr);
-	assert(msg);
-
-	/* Make sure this is in the rigth order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "aA"));
-
-	/* Write the number of items */
-	egg_buffer_add_uint32(&msg->buffer, num);
-
-	for (i = 0; i < num; ++i) {
-		attr = &(arr[i]);
-
-		/* The attribute type */
-		egg_buffer_add_uint32(&msg->buffer, attr->type);
-
-		/* Write out the attribute validity */
-		validity = (((CK_LONG) attr->ulValueLen) == -1) ? 0 : 1;
-		egg_buffer_add_byte(&msg->buffer, validity);
-
-		/* The attribute length and value */
-		if (validity) {
-			egg_buffer_add_uint32(&msg->buffer, attr->ulValueLen);
-			if (gck_rpc_has_bad_sized_ulong_parameter(attr)) {
-				uint64_t val = *(CK_ULONG *)attr->pValue;
-
-				egg_buffer_add_byte_array (&msg->buffer, (unsigned char *)&val, sizeof (val));
-			} else
-				egg_buffer_add_byte_array(&msg->buffer, attr->pValue,
-							  attr->ulValueLen);
-		}
-	}
-
-	return !egg_buffer_has_error(&msg->buffer);
+	return gck_rpc_attributes_write(msg, arr, num, 0);
 }
 
 int gck_rpc_message_read_byte(GckRpcMessage * msg, CK_BYTE * val)
@@ -296,7 +237,7 @@ int gck_rpc_message_read_byte(GckRpcMessage * msg, CK_BYTE * val)
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "y"));
+	if (!gck_rpc_message_verify_part(msg, "y")) return 0;
 	return egg_buffer_get_byte(&msg->buffer, msg->parsed, &msg->parsed,
 				   val);
 }
@@ -306,7 +247,7 @@ int gck_rpc_message_write_byte(GckRpcMessage * msg, CK_BYTE val)
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "y"));
+	if (!gck_rpc_message_verify_part(msg, "y")) return 0;
 	return egg_buffer_add_byte(&msg->buffer, val);
 }
 
@@ -316,7 +257,7 @@ int gck_rpc_message_read_ulong(GckRpcMessage * msg, CK_ULONG * val)
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "u"));
+	if (!gck_rpc_message_verify_part(msg, "u")) return 0;
 
 	if (!egg_buffer_get_uint64(&msg->buffer, msg->parsed, &msg->parsed, &v))
 		return 0;
@@ -330,7 +271,7 @@ int gck_rpc_message_write_ulong(GckRpcMessage * msg, CK_ULONG val)
 	assert(msg);
 
 	/* Make sure this is in the rigth order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "u"));
+	if (!gck_rpc_message_verify_part(msg, "u")) return 0;
 	return egg_buffer_add_uint64(&msg->buffer, val);
 }
 
@@ -340,7 +281,7 @@ int gck_rpc_message_write_byte_buffer(GckRpcMessage * msg, CK_BYTE_PTR arr, CK_U
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fy"));
+	if (!gck_rpc_message_verify_part(msg, "fy")) return 0;
 
 	flags = 0;
 	if (! arr)
@@ -350,7 +291,7 @@ int gck_rpc_message_write_byte_buffer(GckRpcMessage * msg, CK_BYTE_PTR arr, CK_U
 
 	egg_buffer_add_byte(&msg->buffer, flags);
 
-	egg_buffer_add_uint32(&msg->buffer, count_ptr ? *count_ptr : 0x0);
+	egg_buffer_add_uint32(&msg->buffer, count_ptr && arr ? *count_ptr : 0);
 
 	return !egg_buffer_has_error(&msg->buffer);
 }
@@ -362,7 +303,7 @@ gck_rpc_message_write_byte_array(GckRpcMessage * msg, CK_BYTE_PTR arr,
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "ay"));
+	if (!gck_rpc_message_verify_part(msg, "ay")) return 0;
 
 	/* No array, no data, just length */
 	if (!arr) {
@@ -381,7 +322,7 @@ int gck_rpc_message_write_ulong_buffer(GckRpcMessage * msg, CK_ULONG count)
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "fu"));
+	if (!gck_rpc_message_verify_part(msg, "fu")) return 0;
 	return egg_buffer_add_uint32(&msg->buffer, count);
 }
 
@@ -394,7 +335,7 @@ gck_rpc_message_write_ulong_array(GckRpcMessage * msg, CK_ULONG_PTR array,
 	assert(msg);
 
 	/* Check that we're supposed to have this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "au"));
+	if (!gck_rpc_message_verify_part(msg, "au")) return 0;
 
 	/* We send a byte which determines whether there's actual data present or not */
 	egg_buffer_add_byte(&msg->buffer, array ? 1 : 0);
@@ -415,7 +356,7 @@ int gck_rpc_message_read_version(GckRpcMessage * msg, CK_VERSION * version)
 	assert(version);
 
 	/* Check that we're supposed to have this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "v"));
+	if (!gck_rpc_message_verify_part(msg, "v")) return 0;
 
 	return egg_buffer_get_byte(&msg->buffer, msg->parsed, &msg->parsed,
 				   &version->major)
@@ -429,7 +370,7 @@ int gck_rpc_message_write_version(GckRpcMessage * msg, CK_VERSION * version)
 	assert(version);
 
 	/* Check that we're supposed to have this at this point */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "v"));
+	if (!gck_rpc_message_verify_part(msg, "v")) return 0;
 
 	egg_buffer_add_byte(&msg->buffer, version->major);
 	egg_buffer_add_byte(&msg->buffer, version->minor);
@@ -448,7 +389,7 @@ gck_rpc_message_read_space_string(GckRpcMessage * msg, CK_UTF8CHAR * buffer,
 	assert(buffer);
 	assert(length);
 
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "s"));
+	if (!gck_rpc_message_verify_part(msg, "s")) return 0;
 
 	if (!egg_buffer_get_byte_array
 	    (&msg->buffer, msg->parsed, &msg->parsed, &data, &n_data))
@@ -473,7 +414,7 @@ gck_rpc_message_write_space_string(GckRpcMessage * msg, CK_UTF8CHAR * buffer,
 	assert(buffer);
 	assert(length);
 
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "s"));
+	if (!gck_rpc_message_verify_part(msg, "s")) return 0;
 
 	/* XXX it's not really right to treat UTF-8 input as a byte buffer,
 	 * although CK_UTF8CHAR is currently typedef'd to unsigned char in pkcs11.h.

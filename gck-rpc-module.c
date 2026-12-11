@@ -503,8 +503,10 @@ static void call_destroy(void *value)
 		gck_rpc_message_free(cs->req);
 		gck_rpc_message_free(cs->resp);
 
-		if (cs->tls)
+		if (cs->tls) {
 			gck_rpc_close_tls(cs->tls);
+			free(cs->tls);
+		}
 
 		free(cs);
 
@@ -634,6 +636,10 @@ static CK_RV call_send_recv(CallState * cs)
 		goto cleanup;
 
 	len = egg_buffer_decode_uint32(buf);
+	if (len < 4 || len > GCK_RPC_MAX_MESSAGE) {
+		ret = CKR_DEVICE_ERROR;
+		goto cleanup;
+	}
 	if (!egg_buffer_reserve(&resp->buffer, len + resp->buffer.len)) {
 		warning(("couldn't allocate %u byte response area: out of memory", len));
 		ret = CKR_HOST_MEMORY;
@@ -645,8 +651,10 @@ static CK_RV call_send_recv(CallState * cs)
 		goto cleanup;
 
 	egg_buffer_add_empty(&resp->buffer, len);
-	if (!gck_rpc_message_parse(resp, GCK_RPC_RESPONSE))
+	if (!gck_rpc_message_parse(resp, GCK_RPC_RESPONSE)) {
+		ret = CKR_DEVICE_ERROR;
 		goto cleanup;
+	}
 
 	debug(("received response from daemon"));
 
@@ -774,131 +782,11 @@ static CK_RV
 proto_read_attribute_array(GckRpcMessage * msg, CK_ATTRIBUTE_PTR arr,
 			   CK_ULONG len)
 {
-	uint32_t i, num, value, type;
-	CK_ATTRIBUTE_PTR attr;
-	const unsigned char *attrval;
-	size_t attrlen;
-	unsigned char validity;
-	CK_RV ret;
-
-	/* Removed assertion. len == 0 is valid for some ret's,
-	 * see proto_write_attribute_array().
-	 * assert(len);
-	 */
-	assert(msg);
-
-	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "aA"));
-
-	/* Get the number of items. We need this value to be correct */
-	if (!egg_buffer_get_uint32
-	    (&msg->buffer, msg->parsed, &msg->parsed, &num))
-		return PARSE_ERROR;
-
-	if (len != num) {
-
-		/*
-		 * This should never happen in normal operation. It denotes a goof up
-		 * on the other side of our RPC. We should be indicating the exact number
-		 * of attributes to the other side. And it should respond with the same
-		 * number.
-		 */
-
-		warning(("received an attribute array with wrong number of attributes"));
-		return PARSE_ERROR;
-	}
-
-	ret = CKR_OK;
-
-	/* We need to go ahead and read everything in all cases */
-	for (i = 0; i < num; ++i) {
-
-		/* The attribute type */
-		egg_buffer_get_uint32(&msg->buffer, msg->parsed,
-				      &msg->parsed, &type);
-
-		/* Attribute validity */
-		egg_buffer_get_byte(&msg->buffer, msg->parsed,
-				    &msg->parsed, &validity);
-
-		/* And the data itself */
-		if (validity) {
-			if (egg_buffer_get_uint32
-			    (&msg->buffer, msg->parsed, &msg->parsed, &value)
-			    && egg_buffer_get_byte_array(&msg->buffer,
-							 msg->parsed,
-							 &msg->parsed, &attrval,
-							 &attrlen)) {
-				if (attrval && value != attrlen) {
-					warning(("attribute length does not match attribute data"));
-					return PARSE_ERROR;
-				}
-				attrlen = value;
-			} else {
-				warning(("failed reading byte array"));
-				return PARSE_ERROR;
-			}
-		}
-
-		/* Don't act on this data unless no errors */
-		if (egg_buffer_has_error(&msg->buffer))
-			break;
-
-		/* Try and stuff it in the output data */
-		if (arr) {
-			attr = &(arr[i]);
-			if (attr->type != type) {
-				warning(("returned attributes in invalid order"));
-				return PARSE_ERROR;
-			}
-
-			if (validity) {
-				/* Just requesting the attribute size */
-				if (!attr->pValue) {
-					attr->ulValueLen = attrlen;
-
-					/* Wants attribute data, but too small */
-				} else if (attr->ulValueLen < attrlen) {
-					attr->ulValueLen = attrlen;
-					ret = CKR_BUFFER_TOO_SMALL;
-
-					/* Wants attribute data, value is null */
-				} else if (attrval == NULL) {
-					attr->ulValueLen = 0;
-
-					/* Wants attribute data, enough space */
-				} else {
-					CK_ULONG a;
-
-					/* Attribute len is an integer, but
-					 * does not match CK_ULONG size, it's certainly
-					 * a CK_ULONG from a different platform */
-					if (attrlen == sizeof(uint64_t) &&
-					    sizeof(CK_ULONG) != sizeof(uint64_t) &&
-					    gck_rpc_has_ulong_parameter(attr->type)) {
-						attrlen = sizeof(CK_ULONG);
-						a = *(uint64_t *) attrval;
-						attrval = (unsigned char *)&a;
-					}
-					attr->ulValueLen = attrlen;
-					memcpy(attr->pValue, attrval, attrlen);
-				}
-
-				/* Not a valid attribute */
-			} else {
-				attr->ulValueLen = ((CK_ULONG) - 1);
-			}
-		}
-	}
-
-	if (egg_buffer_has_error(&msg->buffer))
-		return PARSE_ERROR;
-
-	/* Read in the code that goes along with these attributes */
-	if (!gck_rpc_message_read_ulong(msg, &ret))
-		return PARSE_ERROR;
-
-	return ret;
+	CK_RV copied = gck_rpc_attributes_read_output(msg, arr, len);
+	CK_ULONG result;
+	if (copied != CKR_OK && copied != CKR_BUFFER_TOO_SMALL) return copied;
+	if (!gck_rpc_message_read_ulong(msg, &result)) return PARSE_ERROR;
+	return result == CKR_OK ? copied : result;
 }
 
 static CK_RV
@@ -913,7 +801,7 @@ proto_read_byte_array(GckRpcMessage * msg, CK_BYTE_PTR arr,
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "ay"));
+	if (!gck_rpc_message_verify_part(msg, "ay")) return PARSE_ERROR;
 
 	/* A single byte which determines whether valid or not */
 	if (!egg_buffer_get_byte
@@ -968,7 +856,7 @@ proto_read_ulong_array(GckRpcMessage * msg, CK_ULONG_PTR arr,
 	assert(msg);
 
 	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "au"));
+	if (!gck_rpc_message_verify_part(msg, "au")) return PARSE_ERROR;
 
 	/* A single byte which determines whether valid or not */
 	if (!egg_buffer_get_byte
@@ -1006,36 +894,7 @@ proto_read_ulong_array(GckRpcMessage * msg, CK_ULONG_PTR arr,
 
 static CK_RV proto_write_mechanism(GckRpcMessage * msg, CK_MECHANISM_PTR mech)
 {
-	assert(msg);
-	assert(mech);
-
-	/* Make sure this is in the right order */
-	assert(!msg->signature || gck_rpc_message_verify_part(msg, "M"));
-
-	/* The mechanism type */
-	egg_buffer_add_uint32(&msg->buffer, mech->mechanism);
-
-	/*
-	 * PKCS#11 mechanism parameters are not easy to serialize. They're
-	 * completely different for so many mechanisms, they contain
-	 * pointers to arbitrary memory, and many callers don't initialize
-	 * them completely or properly.
-	 *
-	 * We only support certain mechanisms.
-	 *
-	 * Also callers do yucky things like leaving parts of the structure
-	 * pointing to garbage if they don't think it's going to be used.
-	 */
-
-	if (gck_rpc_mechanism_has_no_parameters(mech->mechanism))
-		egg_buffer_add_byte_array(&msg->buffer, NULL, 0);
-	else if (gck_rpc_mechanism_has_sane_parameters(mech->mechanism))
-		egg_buffer_add_byte_array(&msg->buffer, mech->pParameter,
-					  mech->ulParameterLen);
-	else
-		return CKR_MECHANISM_INVALID;
-
-	return egg_buffer_has_error(&msg->buffer) ? CKR_HOST_MEMORY : CKR_OK;
+	return gck_rpc_mechanism_encode(msg, mech);
 }
 
 static CK_RV proto_read_info(GckRpcMessage * msg, CK_INFO_PTR info)
@@ -1200,14 +1059,12 @@ proto_read_sesssion_info(GckRpcMessage * msg, CK_SESSION_INFO_PTR info)
 		{ _ret = CKR_HOST_MEMORY; goto _cleanup; }
 
 #define IN_ATTRIBUTE_ARRAY(arr, num) \
-	if (num != 0 && arr == NULL) \
+	if (!gck_rpc_attributes_valid(arr, num)) \
 		{ _ret = CKR_ARGUMENTS_BAD; goto _cleanup; } \
 	if (!gck_rpc_message_write_attribute_array (_cs->req, (arr), (num))) \
 		{ _ret = CKR_HOST_MEMORY; goto _cleanup; }
 
 #define IN_MECHANISM_TYPE(val) \
-	if(!gck_rpc_mechanism_is_supported (val)) \
-		{ _ret = CKR_MECHANISM_INVALID; goto _cleanup; } \
 	if (!gck_rpc_message_write_ulong (_cs->req, val)) \
 		{ _ret = CKR_HOST_MEMORY; goto _cleanup; }
 
@@ -1230,13 +1087,13 @@ proto_read_sesssion_info(GckRpcMessage * msg, CK_SESSION_INFO_PTR info)
 
 #define OUT_BYTE_ARRAY2(arr, len)  \
 	if (_ret == CKR_OK)		\
-		_ret = proto_read_byte_array (_cs->resp, (arr), (len), *(len));
+		_ret = proto_read_byte_array (_cs->resp, (arr), (len), (arr) ? *(len) : 0);
 
 #define OUT_ULONG_ARRAY(a, len) \
 	if (len == NULL) \
 		_ret = CKR_ARGUMENTS_BAD; \
 	if (_ret == CKR_OK) \
-		_ret = proto_read_ulong_array (_cs->resp, (a), (len), *(len));
+		_ret = proto_read_ulong_array (_cs->resp, (a), (len), (a) ? *(len) : 0);
 
 #define OUT_ATTRIBUTE_ARRAY(arr, num) \
 	if (_ret == CKR_OK) \
@@ -1270,9 +1127,8 @@ proto_read_sesssion_info(GckRpcMessage * msg, CK_SESSION_INFO_PTR info)
 	if (len == NULL) \
 		_ret = CKR_ARGUMENTS_BAD; \
 	if (_ret == CKR_OK) \
-		_ret = proto_read_ulong_array (_cs->resp, (arr), (len), *(len)); \
-	if (_ret == CKR_OK && arr) \
-		gck_rpc_mechanism_list_purge (arr, len);
+		_ret = proto_read_ulong_array (_cs->resp, (arr), (len), (arr) ? *(len) : 0); \
+	/* The server's mechanism list is authoritative. */
 
 #define OUT_MECHANISM_INFO(info) \
 	if (info == NULL) \
@@ -1388,7 +1244,7 @@ static CK_RV rpc_C_Initialize(CK_VOID_PTR init_args)
 	}
 
 	srand(time(NULL) ^ pid);
-	pkcs11_app_id = (uint64_t) rand() << 32 | rand();
+	if (!pkcs11_app_id) pkcs11_app_id = (uint64_t) rand() << 32 | rand();
 
 	/* Call through and initialize the daemon */
 	ret = call_lookup(&cs);
@@ -2382,6 +2238,66 @@ rpc_C_SeedRandom(CK_SESSION_HANDLE session, CK_BYTE_PTR seed, CK_ULONG seed_len)
 }
 
 static CK_RV
+rpc_C_LoginUser(CK_SESSION_HANDLE session, CK_USER_TYPE user_type,
+	CK_UTF8CHAR_PTR pin, CK_ULONG pin_len, CK_UTF8CHAR_PTR username, CK_ULONG username_len)
+{
+	BEGIN_CALL(C_LoginUser);
+	IN_ULONG(session);
+	IN_ULONG(user_type);
+	IN_BYTE_ARRAY(pin, pin_len);
+	IN_BYTE_ARRAY(username, username_len);
+	PROCESS_CALL;
+	END_CALL;
+}
+
+static CK_RV
+rpc_C_EncapsulateKey(CK_SESSION_HANDLE session, CK_MECHANISM_PTR mechanism,
+	CK_OBJECT_HANDLE public_key, CK_ATTRIBUTE_PTR template, CK_ULONG count,
+	CK_BYTE_PTR ciphertext, CK_ULONG_PTR length, CK_OBJECT_HANDLE_PTR key)
+{
+	CK_OBJECT_HANDLE result;
+	CK_RV buffer_result;
+	return_val_if_fail(pkcs11_initialized, CKR_CRYPTOKI_NOT_INITIALIZED);
+	return_val_if_fail(mechanism && length && key && (!count || template), CKR_ARGUMENTS_BAD);
+	*key = CK_INVALID_HANDLE;
+	BEGIN_CALL(C_EncapsulateKey);
+	IN_ULONG(session);
+	IN_MECHANISM(mechanism);
+	IN_ULONG(public_key);
+	IN_ATTRIBUTE_ARRAY(template, count);
+	IN_BYTE_BUFFER(ciphertext, length);
+	PROCESS_CALL;
+	buffer_result = proto_read_byte_array(_cs->resp, ciphertext, length, ciphertext ? *length : 0);
+	if (buffer_result != CKR_OK && buffer_result != CKR_BUFFER_TOO_SMALL) {
+		RETURN(buffer_result);
+	}
+	OUT_ULONG(&result);
+	if (_ret == CKR_OK && buffer_result == CKR_OK && ciphertext)
+		*key = result;
+	if (_ret == CKR_OK) _ret = buffer_result;
+	END_CALL;
+}
+
+static CK_RV
+rpc_C_DecapsulateKey(CK_SESSION_HANDLE session, CK_MECHANISM_PTR mechanism,
+	CK_OBJECT_HANDLE private_key, CK_ATTRIBUTE_PTR template, CK_ULONG count,
+	CK_BYTE_PTR ciphertext, CK_ULONG length, CK_OBJECT_HANDLE_PTR key)
+{
+	return_val_if_fail(pkcs11_initialized, CKR_CRYPTOKI_NOT_INITIALIZED);
+	return_val_if_fail(mechanism && key && ciphertext && (!count || template), CKR_ARGUMENTS_BAD);
+	*key = CK_INVALID_HANDLE;
+	BEGIN_CALL(C_DecapsulateKey);
+	IN_ULONG(session);
+	IN_MECHANISM(mechanism);
+	IN_ULONG(private_key);
+	IN_ATTRIBUTE_ARRAY(template, count);
+	IN_BYTE_ARRAY(ciphertext, length);
+	PROCESS_CALL;
+	OUT_ULONG(key);
+	END_CALL;
+}
+
+static CK_RV
 rpc_C_GenerateRandom(CK_SESSION_HANDLE session, CK_BYTE_PTR random_data,
 		     CK_ULONG random_len)
 {
@@ -2410,7 +2326,7 @@ rpc_C_GenerateRandom(CK_SESSION_HANDLE session, CK_BYTE_PTR random_data,
  */
 
 static CK_FUNCTION_LIST functionList = {
-	{CRYPTOKI_VERSION_MAJOR, CRYPTOKI_VERSION_MINOR},	/* version */
+	{2, 40},	/* legacy ABI */
 	rpc_C_Initialize,
 	rpc_C_Finalize,
 	rpc_C_GetInfo,
@@ -2487,4 +2403,140 @@ CK_RV C_GetFunctionList(CK_FUNCTION_LIST_PTR_PTR list)
 
 	*list = &functionList;
 	return CKR_OK;
+}
+
+CK_RV C_LoginUser(CK_SESSION_HANDLE session, CK_USER_TYPE user_type,
+	CK_UTF8CHAR_PTR pin, CK_ULONG pin_len, CK_UTF8CHAR_PTR username, CK_ULONG username_len)
+{
+	return rpc_C_LoginUser(session, user_type, pin, pin_len, username, username_len);
+}
+
+CK_RV C_EncapsulateKey(CK_SESSION_HANDLE session, CK_MECHANISM_PTR mechanism,
+	CK_OBJECT_HANDLE public_key, CK_ATTRIBUTE_PTR template, CK_ULONG count,
+	CK_BYTE_PTR ciphertext, CK_ULONG_PTR length, CK_OBJECT_HANDLE_PTR key)
+{
+	return rpc_C_EncapsulateKey(session, mechanism, public_key, template, count, ciphertext, length, key);
+}
+
+CK_RV C_DecapsulateKey(CK_SESSION_HANDLE session, CK_MECHANISM_PTR mechanism,
+	CK_OBJECT_HANDLE private_key, CK_ATTRIBUTE_PTR template, CK_ULONG count,
+	CK_BYTE_PTR ciphertext, CK_ULONG length, CK_OBJECT_HANDLE_PTR key)
+{
+	return rpc_C_DecapsulateKey(session, mechanism, private_key, template, count, ciphertext, length, key);
+}
+
+#include "gck-rpc-stubs.h"
+
+static CK_FUNCTION_LIST_3_2 functionList32;
+static CK_FUNCTION_LIST_3_0 functionList30;
+static pthread_once_t interface_once = PTHREAD_ONCE_INIT;
+static CK_INTERFACE interfaces[] = {
+	{ (char *)"PKCS 11", &functionList32, 0 },
+	{ (char *)"PKCS 11", &functionList30, 0 },
+	{ (char *)"PKCS 11", &functionList, 0 }
+};
+
+static void initialize_interfaces(void)
+{
+	memcpy(&functionList32, &functionList, sizeof(functionList));
+	functionList32.version.major = 3;
+	functionList32.version.minor = 2;
+#define ENTRY(NAME) functionList32.NAME = rpc_##NAME
+	functionList32.C_GetInterfaceList = C_GetInterfaceList;
+	functionList32.C_GetInterface = C_GetInterface;
+	ENTRY(C_LoginUser);
+	ENTRY(C_SessionCancel);
+	ENTRY(C_MessageEncryptInit); ENTRY(C_EncryptMessage);
+	ENTRY(C_EncryptMessageBegin); ENTRY(C_EncryptMessageNext); ENTRY(C_MessageEncryptFinal);
+	ENTRY(C_MessageDecryptInit); ENTRY(C_DecryptMessage);
+	ENTRY(C_DecryptMessageBegin); ENTRY(C_DecryptMessageNext); ENTRY(C_MessageDecryptFinal);
+	ENTRY(C_MessageSignInit); ENTRY(C_SignMessage);
+	ENTRY(C_SignMessageBegin); ENTRY(C_SignMessageNext); ENTRY(C_MessageSignFinal);
+	ENTRY(C_MessageVerifyInit); ENTRY(C_VerifyMessage);
+	ENTRY(C_VerifyMessageBegin); ENTRY(C_VerifyMessageNext); ENTRY(C_MessageVerifyFinal);
+	ENTRY(C_EncapsulateKey); ENTRY(C_DecapsulateKey);
+	ENTRY(C_VerifySignatureInit); ENTRY(C_VerifySignature);
+	ENTRY(C_VerifySignatureUpdate); ENTRY(C_VerifySignatureFinal);
+	ENTRY(C_GetSessionValidationFlags); ENTRY(C_AsyncComplete); ENTRY(C_AsyncGetID);
+	ENTRY(C_AsyncJoin); ENTRY(C_WrapKeyAuthenticated); ENTRY(C_UnwrapKeyAuthenticated);
+#undef ENTRY
+	memcpy(&functionList30, &functionList32, sizeof(functionList30));
+	functionList30.version.minor = 0;
+}
+
+static CK_RV remote_interface_version(CK_VERSION_PTR version)
+{
+	CallState *cs;
+	CK_RV result;
+	const char *path;
+	pthread_mutex_lock(&init_mutex);
+	if (!pkcs11_socket_path[0]) {
+		path = getenv("PKCS11_PROXY_SOCKET");
+		if (!path || !*path) {
+			pthread_mutex_unlock(&init_mutex);
+			return CKR_DEVICE_ERROR;
+		}
+		snprintf(pkcs11_socket_path, sizeof(pkcs11_socket_path), "%s%s", path,
+			strncmp(path, "tcp://", 6) && strncmp(path, "tls://", 6) ? ".pkcs11" : "");
+	}
+	if (!tls_psk_key_filename[0]) {
+		path = getenv("PKCS11_PROXY_TLS_PSK_FILE");
+		if (path) snprintf(tls_psk_key_filename, sizeof(tls_psk_key_filename), "%s", path);
+	}
+	if (!pkcs11_app_id) {
+		/* Discovery is permitted before C_Initialize. */
+		pkcs11_app_id = ((uint64_t)getpid() << 32) ^ (uint64_t)time(NULL);
+	}
+	result = call_lookup(&cs);
+	if (result == CKR_OK) {
+		result = call_prepare(cs, GCK_RPC_CALL_C_GetInterfaceVersion);
+		if (result == CKR_OK) result = call_run(cs);
+		if (result == CKR_OK && !gck_rpc_message_read_version(cs->resp, version))
+			result = PARSE_ERROR;
+		result = call_done(cs, result);
+	}
+	pthread_mutex_unlock(&init_mutex);
+	return result;
+}
+
+CK_RV C_GetInterfaceList(CK_INTERFACE_PTR list, CK_ULONG_PTR count)
+{
+	CK_VERSION remote;
+	CK_ULONG first, needed, capacity;
+	CK_RV result;
+	if (!count) return CKR_ARGUMENTS_BAD;
+	result = remote_interface_version(&remote);
+	if (result != CKR_OK) return result;
+	pthread_once(&interface_once, initialize_interfaces);
+	first = remote.major < 3 ? 2 : (remote.major == 3 && remote.minor < 2 ? 1 : 0);
+	needed = 3 - first;
+	capacity = *count;
+	*count = needed;
+	if (!list) return CKR_OK;
+	if (capacity < needed) return CKR_BUFFER_TOO_SMALL;
+	memcpy(list, interfaces + first, needed * sizeof(*list));
+	return CKR_OK;
+}
+
+CK_RV C_GetInterface(CK_UTF8CHAR_PTR name, CK_VERSION_PTR version,
+	CK_INTERFACE_PTR_PTR interface, CK_FLAGS flags)
+{
+	CK_VERSION remote;
+	CK_ULONG first, i;
+	CK_RV result;
+	if (!interface) return CKR_ARGUMENTS_BAD;
+	*interface = NULL;
+	if (flags || (name && strcmp((char *)name, "PKCS 11"))) return CKR_ARGUMENTS_BAD;
+	result = remote_interface_version(&remote);
+	if (result != CKR_OK) return result;
+	pthread_once(&interface_once, initialize_interfaces);
+	first = remote.major < 3 ? 2 : (remote.major == 3 && remote.minor < 2 ? 1 : 0);
+	for (i = first; i < 3; ++i) {
+		CK_VERSION *candidate = interfaces[i].pFunctionList;
+		if (!version || (version->major == candidate->major && version->minor == candidate->minor)) {
+			*interface = interfaces + i;
+			return CKR_OK;
+		}
+	}
+	return CKR_ARGUMENTS_BAD;
 }

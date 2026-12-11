@@ -1,0 +1,19 @@
+PKCS11 Proxy
+============
+
+The RPC, buffer and TLS sources retain their original copyright notices
+and are licensed under the GNU Library General Public License, version 2
+or (at your option) any later version. See COPYING.LIB.
+
+Copyright (C) 2008 Stef Walter
+Copyright (C) 2013 NORDUnet A/S
+Additional contributors are identified in the source files and git history.
+
+The synchronized pkcs11/pkcs11.h is from SoftHSMv2 src/lib/pkcs11/pkcs11.h
+(p11-kit PKCS #11 3.2 header). Its complete permissive redistribution notice
+is preserved in that file and installed beside this notice as pkcs11.h.
+Copyright 2006, 2007 g10 Code GmbH
+Copyright 2006 Andreas Jellinghaus
+Copyright 2017, 2021-2025 Red Hat, Inc.
+
+No ownership of SoftHSM, p11-kit, OpenSSL or SymCrypt is claimed.

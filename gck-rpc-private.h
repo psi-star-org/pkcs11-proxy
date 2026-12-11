@@ -107,6 +107,10 @@ enum {
 	GCK_RPC_CALL_C_DeriveKey,
 	GCK_RPC_CALL_C_SeedRandom,
 	GCK_RPC_CALL_C_GenerateRandom,
+	GCK_RPC_CALL_C_GetInterfaceVersion,
+	GCK_RPC_CALL_C_LoginUser,
+	GCK_RPC_CALL_C_EncapsulateKey,
+	GCK_RPC_CALL_C_DecapsulateKey,
 
 	GCK_RPC_CALL_MAX
 };
@@ -204,6 +208,10 @@ static const GckRpcCall gck_rpc_calls[] = {
 	{GCK_RPC_CALL_C_DeriveKey, "C_DeriveKey", "uMuaA", "u"},
 	{GCK_RPC_CALL_C_SeedRandom, "C_SeedRandom", "uay", ""},
 	{GCK_RPC_CALL_C_GenerateRandom, "C_GenerateRandom", "ufy", "ay"},
+	{GCK_RPC_CALL_C_GetInterfaceVersion, "C_GetInterfaceVersion", "", "v"},
+	{GCK_RPC_CALL_C_LoginUser, "C_LoginUser", "uuayay", ""},
+	{GCK_RPC_CALL_C_EncapsulateKey, "C_EncapsulateKey", "uMuaAfy", "ayu"},
+	{GCK_RPC_CALL_C_DecapsulateKey, "C_DecapsulateKey", "uMuaAay", "u"},
 };
 
 #ifdef _DEBUG
@@ -212,7 +220,7 @@ static const GckRpcCall gck_rpc_calls[] = {
 #endif
 
 #define GCK_RPC_HANDSHAKE \
-	"PRIVATE-GNOME-KEYRING-PKCS11-PROTOCOL-V-3"
+	"PRIVATE-GNOME-KEYRING-PKCS11-PROTOCOL-V-4"
 #define GCK_RPC_HANDSHAKE_LEN \
 	(sizeof (GCK_RPC_HANDSHAKE) - 1)
 
@@ -235,6 +243,7 @@ typedef struct _GckRpcMessage {
 
 #define GCK_RPC_BYTE_BUFFER_NULL_DATA	1
 #define GCK_RPC_BYTE_BUFFER_NULL_COUNT	2
+#define GCK_RPC_MAX_MESSAGE (64U * 1024U * 1024U)
 
 GckRpcMessage *gck_rpc_message_new(EggBufferAllocator allocator);
 
@@ -301,25 +310,17 @@ void gck_rpc_debug(const char *msg, ...);
 #include <assert.h>
 #endif
 
-/*
- * PKCS#11 mechanism parameters are not easy to serialize. They're
- * completely different for so many mechanisms, they contain
- * pointers to arbitrary memory, and many callers don't initialize
- * them completely or properly.
- *
- * We only support certain mechanisms.
- *
- * Also callers do yucky things like leaving parts of the structure
- * pointing to garbage if they don't think it's going to be used.
- */
-
-int gck_rpc_mechanism_is_supported(CK_MECHANISM_TYPE mech);
-void gck_rpc_mechanism_list_purge(CK_MECHANISM_TYPE_PTR mechs,
-				  CK_ULONG_PTR n_mechs);
-int gck_rpc_mechanism_has_sane_parameters(CK_MECHANISM_TYPE type);
-int gck_rpc_mechanism_has_no_parameters(CK_MECHANISM_TYPE mech);
-int gck_rpc_has_bad_sized_ulong_parameter(CK_ATTRIBUTE_PTR attr);
 int gck_rpc_has_ulong_parameter(CK_ATTRIBUTE_TYPE type);
+
+typedef void *(*GckRpcAllocator)(void *context, size_t size);
+CK_RV gck_rpc_mechanism_encode(GckRpcMessage *msg, const CK_MECHANISM *mechanism);
+CK_RV gck_rpc_mechanism_decode(GckRpcMessage *msg, CK_MECHANISM *mechanism,
+                              GckRpcAllocator allocator, void *context);
+int gck_rpc_attributes_write(GckRpcMessage *msg, CK_ATTRIBUTE_PTR attrs, CK_ULONG count, int buffers);
+CK_RV gck_rpc_attributes_read(GckRpcMessage *msg, CK_ATTRIBUTE_PTR *attrs, CK_ULONG_PTR count,
+                              int buffers, GckRpcAllocator allocator, void *context);
+CK_RV gck_rpc_attributes_read_output(GckRpcMessage *msg, CK_ATTRIBUTE_PTR attrs, CK_ULONG count);
+int gck_rpc_attributes_valid(CK_ATTRIBUTE_PTR attrs, CK_ULONG count);
 
 /* Parses strings (prefix) to host and port components. */
 int gck_rpc_parse_host_port(const char *prefix, char **host, char **port);

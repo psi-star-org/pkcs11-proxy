@@ -11,6 +11,7 @@
 
 /* Call to initialize the module and start listening, returns socket or -1 */
 int gck_rpc_layer_initialize(const char *prefix, CK_FUNCTION_LIST_PTR funcs);
+void gck_rpc_layer_set_interface(CK_INTERFACE_PTR interface);
 
 /* Should be called to cleanup dispatcher */
 void gck_rpc_layer_uninitialize(void);

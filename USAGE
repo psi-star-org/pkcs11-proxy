@@ -33,6 +33,44 @@ slots: Slot 0           SoftHSM
   other flags=0x40 serial num  :  1
 
 
+End-to-end integration test (PKCS #11 3.2/PQC)
+=============================================
+
+The default test-enabled build installs libexec/pkcs11-proxy-test. It uses
+an already initialized token (default label "SoftHSM") through a running
+daemon. Do not use a production token: the test creates session keys and
+logs in/out. No PIN or PSK is printed by the test.
+
+  PKCS11_PROXY_SOCKET=tls://server.example.com:2345 \
+  PKCS11_PROXY_TLS_PSK_FILE=/run/secrets/proxy.psk \
+  PKCS11_TEST_PIN_FILE=/run/secrets/user-pin \
+  PKCS11_TEST_TOKEN_LABEL=SoftHSM \
+  /opt/softhsm/libexec/pkcs11-proxy-test \
+      /opt/softhsm/lib/libpkcs11-proxy.so
+
+PKCS11_TEST_PIN is an alternative to the PIN file; the test-only default
+is "1234". The optional PKCS11_TEST_MODULE points to a directly loadable
+SoftHSM module and enables exact direct/remote mechanism and metadata
+comparison (SOFTHSM2_CONF must give that process access to the same token).
+Without that variable the test still retrieves metadata for every remote
+mechanism. The installed module path can be omitted when the original
+installation prefix/libdir is unchanged.
+
+All three ML-DSA parameter sets are exercised with hedged/deterministic
+signatures, context bytes, omitted parameters and multipart signing;
+all three ML-KEM parameter sets are exercised with size queries, short
+buffers and matching encapsulated/decapsulated shared secrets. Classical
+tests cover AES-GCM with AAD, RSA-OAEP, SHA256 RSA-PSS and bidirectional ECDH.
+The executable returns nonzero on any failure and does not skip missing
+PQC mechanisms. Actual algorithms/capabilities remain the server module's
+responsibility.
+
+Use TLS for network deployments: tcp:// is unencrypted and intended only
+for trusted local testing. TLS authenticates the PSK holder, not an
+individual PKCS #11 user; token PIN/session authorization is still needed.
+Application IDs are connection correlation identifiers, not credentials.
+
+
 IPv6 and DNS
 ============
 

@@ -208,6 +208,8 @@ enum {
 int main(int argc, char *argv[])
 {
 	CK_C_GetFunctionList func_get_list;
+	CK_C_GetInterface func_get_interface;
+	CK_INTERFACE_PTR interface = NULL;
 	CK_FUNCTION_LIST_PTR funcs;
 	void *module;
 	const char *path, *tls_psk_keyfile;
@@ -250,6 +252,15 @@ int main(int argc, char *argv[])
 			argv[1], (int)rv);
 		exit(1);
 	}
+	func_get_interface = (CK_C_GetInterface)dlsym(module, "C_GetInterface");
+	if (func_get_interface &&
+	    func_get_interface((CK_UTF8CHAR_PTR)"PKCS 11", NULL, &interface, 0) == CKR_OK &&
+	    interface && interface->pFunctionList) {
+		CK_VERSION *version = interface->pFunctionList;
+		if (version->major >= 3)
+			funcs = (CK_FUNCTION_LIST_PTR)interface->pFunctionList;
+	}
+	gck_rpc_layer_set_interface(interface);
 
 	/* RPC layer expects initialized module */
 	memset(&init_args, 0, sizeof(init_args));

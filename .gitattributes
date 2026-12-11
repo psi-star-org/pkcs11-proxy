@@ -1,0 +1,8 @@
+/.gitattributes text eol=lf
+/COPYING* text eol=lf
+/NOTICE text eol=lf
+/pkcs11/pkcs11.h text eol=lf
+/gck-rpc-attributes.c text eol=lf
+/gck-rpc-mechanism.c text eol=lf
+/gck-rpc-stubs.h text eol=lf
+/tests/** text eol=lf
